@@ -438,6 +438,105 @@ static volatile uint64_t standalone_marks[32];
 #define DBG_MARK ((volatile uint64_t *)(HW_WINDOW_PA + 0x7f00000ull + 0x100))
 #endif
 
+#ifdef HYPERWIN_STANDALONE_COMPAT
+/* GenieZone virtual-timer IMASK fix, located by pattern scan, not by RVA.
+ *
+ * On timer expiry GenieZone sets CNTV_CTL_EL0.IMASK = 1. Windows' one-shot
+ * rearm clears it, but the periodic rearm path (HalpGitAcknowledgeInterrupt)
+ * writes only CNTV_CVAL_EL0 and never CNTV_CTL_EL0, so after the first tick
+ * the timer PPI stays masked forever and the guest clock stops.
+ *
+ * Scan the kernel's executable sections for the periodic site: an
+ * "msr CNTV_CVAL_EL0, xN" immediately followed by a backward branch to the
+ * epilogue, with a CNTVCT read nearby before it and no CNTV_CTL write after
+ * it (the one-shot path writes CTL right after CVAL, which separates the
+ * two; ntoskrnl contains exactly two CVAL writes and one CTL write).
+ * Require exactly one candidate. Then find a cave: six zero words of .text
+ * padding between a ret/br and the next function's paciasp/pacibsp.
+ * Replace only the branch after the CVAL write with a branch to a thunk
+ * that read-modify-writes CNTV_CTL_EL0 clearing just IMASK (when ENABLE is
+ * set), then branches to the original epilogue. The CVAL write itself is
+ * untouched, so write order is preserved by construction.
+ *
+ * DBG_MARK[13]: 1 installed, 2 no candidate, 3 multiple candidates,
+ * 4 no cave. Site/cave RVAs go to the console either way. */
+static void install_timer_imask_fix(uint64_t base, uint32_t size)
+{
+    static int done;
+    uint32_t pe, nsec, opt, i, candidates = 0;
+    uint64_t site = 0, epilogue = 0, cave = 0;
+    const uint8_t *hdr;
+    if (done) return;
+    if (size < 0x1000u) { DBG_MARK[13] = 2; return; }
+    pe = *(const uint32_t *)(base + 0x3c);
+    if (pe < 0x40u || pe > 0x400u || *(const uint32_t *)(base + pe) != 0x4550u) {
+        DBG_MARK[13] = 2; return;
+    }
+    hdr = (const uint8_t *)(base + pe);
+    nsec = *(const uint16_t *)(hdr + 6);
+    opt = *(const uint16_t *)(hdr + 20);
+    for (i = 0; i < nsec && i < 32; ++i) {
+        const uint8_t *sec = hdr + 24 + opt + i * 40;
+        uint32_t vsize = *(const uint32_t *)(sec + 8);
+        uint32_t vaddr = *(const uint32_t *)(sec + 12);
+        uint32_t chars = *(const uint32_t *)(sec + 36);
+        uint32_t off, end;
+        if (!(chars & 0x20000000u) || vaddr >= size) continue;   /* executable */
+        end = vaddr + vsize;
+        if (end > size) end = size;
+        for (off = vaddr; off + 8 <= end; off += 4) {
+            const uint32_t *w = (const uint32_t *)(base + off);
+            int32_t rel;
+            uint32_t k, near_ctl = 0, near_cntvct = 0;
+            if ((w[0] & 0xffffffe0u) != 0xd51be340u) continue;   /* msr CNTV_CVAL_EL0, xN */
+            if ((w[1] & 0x7c000000u) != 0x14000000u) continue;   /* b epilogue */
+            rel = (int32_t)((w[1] & 0x03ffffffu) << 6) >> 6;
+            if (rel >= -4 || rel < -0x40) continue;              /* backward, in-function */
+            for (k = 2; k < 10 && off + 4 * k + 4 <= end; ++k)
+                if ((w[k] & 0xffffffe0u) == 0xd51be320u) near_ctl = 1;  /* msr CNTV_CTL_EL0 */
+            if (near_ctl) continue;                              /* one-shot path */
+            for (k = 1; k <= 24 && off >= vaddr + 4 * k; ++k)
+                if ((w[-(int32_t)k] & 0xffffffe0u) == 0xd53be040u) near_cntvct = 1;
+            if (!near_cntvct) continue;
+            ++candidates;
+            site = base + off;
+            epilogue = base + off + 4 + (uint64_t)(int64_t)(rel * 4);
+        }
+        if (!cave) {
+            for (off = vaddr + 4; off + 28 <= end; off += 4) {
+                const uint32_t *w = (const uint32_t *)(base + off);
+                uint32_t k;
+                if (w[-1] != 0xd65f03c0u && (w[-1] & 0xfffffc1fu) != 0xd61f0000u) continue;
+                if (w[6] != 0xd503233fu && w[6] != 0xd503237fu) continue;  /* paciasp/pacibsp */
+                for (k = 0; k < 6; ++k) if (w[k]) break;
+                if (k == 6) { cave = base + off; break; }
+            }
+        }
+    }
+    put("TIMER-SCAN candidates="); puthex(candidates);
+    put(" site="); puthex(site ? site - base : 0);
+    put(" cave="); puthex(cave ? cave - base : 0); put("\r\n");
+    if (!candidates) { DBG_MARK[13] = 2; return; }
+    if (candidates > 1) { DBG_MARK[13] = 3; return; }
+    if (!cave) { DBG_MARK[13] = 4; return; }
+    {
+        volatile uint32_t *c = (volatile uint32_t *)cave;
+        c[0] = 0xd53be330u;    /* mrs x16, CNTV_CTL_EL0 */
+        c[1] = 0x36000070u;    /* tbz w16, #0, +3 (ENABLE clear: skip) */
+        c[2] = 0x927efa10u;    /* and x16, x16, #~2 (clear IMASK only) */
+        c[3] = 0xd51be330u;    /* msr CNTV_CTL_EL0, x16 */
+        c[4] = 0xd5033fdfu;    /* isb */
+        write_b((uint32_t *)&c[5], epilogue);
+        flush_code((void *)c, 24);
+        write_b((uint32_t *)(site + 4), cave);
+        flush_code((void *)(site + 4), 4);
+    }
+    done = 1;
+    DBG_MARK[13] = 1;
+    put("TIMER-PATCH cntv imask thunk installed\r\n");
+}
+#endif
+
 static int is_arm64_image(const uint8_t *p, uint64_t room, uint32_t *size)
 {
     uint32_t pe;
@@ -588,6 +687,7 @@ static void mark_kernel_entry(void)
             flush_code((void *)(best + 0x5ac65cu), 4);
             DBG_MARK[8] |= 0x100000000ull;
         }
+        install_timer_imask_fix(best, best_size);
         /* Scaling needs a place for every counter read in the kernel, with room to spare for
          * the two trap stubs, which take their space first. Otherwise nothing is scaled. */
         kernel_base = best;
@@ -749,20 +849,53 @@ void HyperwinTraceInstall(void *system)
 #ifdef HYPERWIN_STANDALONE_COMPAT
 /* Gunyah advertises a PSCI idle state whose power_state is 0x04000000.
  * QEMU rejects any state with bits above bit 16, and Windows bugchecks
- * INTERNAL_POWER_ERROR. A zero state is a WFI, which QEMU accepts. */
+ * INTERNAL_POWER_ERROR. A zero state is a WFI, which QEMU accepts.
+ *
+ * The idle entries may live in the DSDT (per-processor _LPI) as well as in
+ * SSDTs, so scan both -- the DSDT is reached through the FADT, it is not in
+ * the XSDT -- and fix the checksum of every table changed. Also dump the
+ * SMP-relevant ACPI facts (FADT ARM boot flags, MADT GICC/GICD/GICR) to the
+ * console and DBG_MARK[14..19], so one 8-vCPU run says whether the MADT
+ * describes 8 redistributor frames and an HVC PSCI conduit. */
+static uint32_t patch_idle_in_table(uint8_t *tbl)
+{
+    static const uint8_t gas[12] = {
+        0x7f, 0x20, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00
+    };
+    uint32_t len = *(const uint32_t *)(tbl + 4), o, patched = 0;
+    if (len < 48 || len > 0x20000) return 0;
+    for (o = 36; o + 12 <= len; ++o) {
+        uint32_t k;
+        for (k = 0; k < 12 && tbl[o + k] == gas[k]; ++k) {}
+        if (k != 12) continue;
+        *(uint64_t *)(tbl + o + 4) = 0;
+        ++patched;
+    }
+    if (patched) {
+        uint32_t sum = 0;
+        tbl[9] = 0;
+        for (o = 0; o < len; ++o) sum += tbl[o];
+        tbl[9] = (uint8_t)(0x100 - (sum & 0xff));
+    }
+    return patched;
+}
+
+static int sig_is(const uint8_t *t, const char *sig)
+{
+    return t[0] == (uint8_t)sig[0] && t[1] == (uint8_t)sig[1] &&
+           t[2] == (uint8_t)sig[2] && t[3] == (uint8_t)sig[3];
+}
+
 static void patch_idle_state(void *system)
 {
     static const uint8_t acpi20[16] = {
         0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11,
         0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81
     };
-    static const uint8_t gas[12] = {
-        0x7f, 0x20, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00
-    };
     uint64_t n = *(uint64_t *)((uint8_t *)system + 0x68);
     uint8_t *tables = *(uint8_t **)((uint8_t *)system + 0x70);
     uint64_t i, rsdp = 0, xsdt, count, t;
-    uint32_t patched = 0;
+    uint32_t patched = 0, dsdt_patched = 0;
     for (i = 0; i < n && i < 64; ++i) {
         uint8_t *g = tables + i * 24;
         uint32_t k;
@@ -775,20 +908,51 @@ static void patch_idle_state(void *system)
     count = (*(uint32_t *)(xsdt + 4) - 36) / 8;
     for (t = 0; t < count && t < 32; ++t) {
         uint8_t *tbl = *(uint8_t **)(xsdt + 36 + t * 8);
-        uint32_t len, o;
-        if (tbl[0] != 'S' || tbl[1] != 'S' || tbl[2] != 'D' || tbl[3] != 'T') continue;
-        if (tbl[1] == 'S' && tbl[0] == 'D') continue;
-        len = *(uint32_t *)(tbl + 4);
-        if (len < 48 || len > 0x20000) continue;
-        for (o = 36; o + 12 <= len; ++o) {
-            uint32_t k;
-            for (k = 0; k < 12 && tbl[o + k] == gas[k]; ++k) {}
-            if (k != 12) continue;
-            *(uint64_t *)(tbl + o + 4) = 0;
-            ++patched;
+        uint32_t len = *(const uint32_t *)(tbl + 4);
+        if (sig_is(tbl, "SSDT")) {
+            patched += patch_idle_in_table(tbl);
+        } else if (sig_is(tbl, "FACP") && len >= 148) {
+            uint64_t dsdt = *(const uint64_t *)(tbl + 140);   /* X_DSDT */
+            uint32_t armboot = *(const uint16_t *)(tbl + 129);
+            put("SMP FADT armboot="); puthex(armboot);
+            put(" dsdt="); puthex(dsdt); put("\r\n");
+            DBG_MARK[15] = armboot;
+            if (dsdt && sig_is((const uint8_t *)dsdt, "DSDT")) {
+                dsdt_patched = patch_idle_in_table((uint8_t *)dsdt);
+                patched += dsdt_patched;
+            }
+        } else if (sig_is(tbl, "APIC")) {
+            uint32_t off, gicc = 0;
+            put("SMP MADT len="); puthex(len); put("\r\n");
+            DBG_MARK[19] = len;
+            for (off = 44; off + 2 <= len && tbl[off + 1]; off += tbl[off + 1]) {
+                uint8_t type = tbl[off], elen = tbl[off + 1];
+                if (type == 0x0b) {                            /* GICC */
+                    put("SMP GICC uid="); puthex(*(const uint32_t *)(tbl + off + 8));
+                    put(" len="); puthex(elen);
+                    put(" flags="); puthex(*(const uint32_t *)(tbl + off + 12));
+                    if (elen >= 68) { put(" gicr="); puthex(*(const uint64_t *)(tbl + off + 60)); }
+                    if (elen >= 76) { put(" mpidr="); puthex(*(const uint64_t *)(tbl + off + 68)); }
+                    put("\r\n");
+                    ++gicc;
+                } else if (type == 0x0c && elen >= 24) {       /* GICD */
+                    put("SMP GICD base="); puthex(*(const uint64_t *)(tbl + off + 8));
+                    put(" ver="); puthex(tbl[off + 20]); put("\r\n");
+                } else if (type == 0x0e && elen >= 16) {       /* GICR */
+                    put("SMP GICR base="); puthex(*(const uint64_t *)(tbl + off + 4));
+                    put(" range="); puthex(*(const uint32_t *)(tbl + off + 12)); put("\r\n");
+                    DBG_MARK[16] = *(const uint32_t *)(tbl + off + 12);
+                } else if (type == 0x0f && elen >= 16) {       /* GITS */
+                    put("SMP GITS base="); puthex(*(const uint64_t *)(tbl + off + 8)); put("\r\n");
+                }
+            }
+            DBG_MARK[14] = gicc;
         }
     }
-    put("IDLE states="); puthex(patched); put("\r\n");
+    DBG_MARK[17] = patched;
+    DBG_MARK[18] = dsdt_patched;
+    put("IDLE states="); puthex(patched);
+    put(" dsdt="); puthex(dsdt_patched); put("\r\n");
 }
 
 uint64_t StandaloneCompatEntry(void *image, void *system)
