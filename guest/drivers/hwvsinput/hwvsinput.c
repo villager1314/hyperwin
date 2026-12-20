@@ -86,6 +86,46 @@ static void diag(ULONG index, ULONG value)
     d = (volatile ULONG *)MmMapIoSpace(pa, PAGE_SIZE, MmCached);
     if (!d) return;
     d[index] = value;
+    if (index == 44) {
+        unsigned long long ctl, cval, count;
+        __asm__ volatile("isb; mrs %0, cntv_ctl_el0; mrs %1, cntv_cval_el0; mrs %2, cntvct_el0"
+                         : "=r"(ctl), "=r"(cval), "=r"(count) :: "memory");
+        d[324] = (ULONG)ctl;
+        d[325] = (ULONG)(cval - count);
+        d[326] = (ULONG)((cval - count) >> 32);
+        d[327] = (ULONG)count;
+        d[328] = (ULONG)(count >> 32);
+        /* Single input worker. One trial per driver load. */
+        static unsigned long long first, deadline;
+        static int fired;
+        unsigned long long freq;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        d[333] = KeQueryActiveProcessorCountEx(0xffff);
+        d[334] = (ULONG)freq;
+        if (!fired && d[333] == 1 && freq == 13000000 &&
+            d[320] == 0x4c414202 && d[321] == 0 && d[322] == 1 &&
+            ctl == 7 && count > cval && count - cval > freq) {
+            if (!first || deadline != cval) {
+                first = count;
+                deadline = cval;
+            } else if (count > first && count - first >= 10 * freq) {
+                unsigned long long check, current, after;
+                __asm__ volatile("isb; mrs %0, cntv_cval_el0; mrs %1, cntv_ctl_el0"
+                                 : "=r"(check), "=r"(current) :: "memory");
+                if (check == deadline && current == 7) {
+                    fired = 1;
+                    d[331] = (ULONG)current;
+                    d[330] = value;
+                    __asm__ volatile("msr cntv_ctl_el0, %1; isb; mrs %0, cntv_ctl_el0"
+                                     : "=r"(after) : "r"(current & ~2ULL) : "memory");
+                    d[332] = (ULONG)after;
+                    d[336] = value;
+                }
+            }
+        } else first = 0;
+        d[335] = !!first;
+        d[329] = value;
+    }
     MmUnmapIoSpace((PVOID)d, PAGE_SIZE);
 }
 

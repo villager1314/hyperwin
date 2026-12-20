@@ -442,7 +442,10 @@ static void watch_children(PVOID context)
     ULONG round, i;
     for (round = 0; round < 6; ++round) {
         delay.QuadPart = -100000000LL;
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        diag(322, 1 + round * 4);
+        NTSTATUS wait_status = KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        diag(323, (ULONG)wait_status);
+        diag(322, 2 + round * 4);
         for (i = 0; i < f->nchild && i < 12; ++i) {
             ULONG code = 0xffff, st = 0, req = 0;
             DEVPROPTYPE type;
@@ -450,6 +453,7 @@ static void watch_children(PVOID context)
             IoGetDevicePropertyData(f->child[i], &status, 0, 0, sizeof st, &st, &req, &type);
             diag(16 + i, (code & 0xff) << 24 | (st & 0xffffff));
         }
+        diag(322, 3 + round * 4);
         diag(31, round + 1);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -535,7 +539,11 @@ map:
     diag(2, 4);
     {
         HANDLE t;
-        if (NT_SUCCESS(PsCreateSystemThread(&t, THREAD_ALL_ACCESS, NULL, NULL, NULL, watch_children, f))) ZwClose(t);
+        diag(320, 0x4c414201);
+        NTSTATUS result = PsCreateSystemThread(&t, THREAD_ALL_ACCESS, NULL, NULL, NULL, watch_children, f);
+        diag(321, (ULONG)result);
+        diag(320, 0x4c414202);
+        if (NT_SUCCESS(result)) ZwClose(t);
     }
     return STATUS_SUCCESS;
 }

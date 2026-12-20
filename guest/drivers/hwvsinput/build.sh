@@ -13,6 +13,7 @@ clang --target=aarch64-w64-mingw32 -nostdinc -isystem guest/drivers/hwpci/shim -
 cat > "$OUT/ntoskrnl.def" <<'DEF'
 LIBRARY ntoskrnl.exe
 EXPORTS
+KeQueryActiveProcessorCountEx
 ExCreateCallback
 ExNotifyCallback
 ExRegisterCallback
