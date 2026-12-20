@@ -96,30 +96,14 @@ static void diag(ULONG index, ULONG value)
         d[326] = (ULONG)((cval - count) >> 32);
         d[327] = (ULONG)count;
         d[328] = (ULONG)(count >> 32);
-        /* One listener, one write per distinct deadline. Never alter CVAL. */
-        static unsigned long long last;
-        static ULONG restores;
+        /* Diagnostic snapshot only: IMASK clearing moved to COMPAT.EFI.
+         * The input-driven unmask (Timer2/Timer3) is rolled back: the host
+         * heartbeat only ran for a 3 s window after the enable frame, then
+         * the timer remasked and Windows froze. */
         unsigned long long freq;
-        ULONG cpus = KeQueryActiveProcessorCountEx(0xffff);
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        d[333] = cpus;
+        d[333] = KeQueryActiveProcessorCountEx(0xffff);
         d[334] = (ULONG)freq;
-        if (cpus == 1 && freq == 13000000 && d[320] == 0x4c414202 &&
-            d[321] == 0 && d[322] != 0 && ctl == 7 && count > cval &&
-            count - cval > 26000 && (!restores || cval != last)) {
-            unsigned long long check, current, after;
-            __asm__ volatile("isb; mrs %0, cntv_cval_el0; mrs %1, cntv_ctl_el0"
-                             : "=r"(check), "=r"(current) :: "memory");
-            if (check == cval && current == 7) {
-                __asm__ volatile("msr cntv_ctl_el0, %1; isb; mrs %0, cntv_ctl_el0"
-                                 : "=r"(after) : "r"(current & ~2ULL) : "memory");
-                last = cval;
-                d[330] = value;
-                d[331] = (ULONG)current;
-                d[332] = (ULONG)after;
-                d[336] = ++restores;
-            }
-        }
         d[329] = value;
     }
     MmUnmapIoSpace((PVOID)d, PAGE_SIZE);
