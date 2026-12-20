@@ -1,4 +1,6 @@
-HyperWin Lab Timer5. Unofficial diagnostic build. Source base nanofuxion/hyperwin 4c1d2e8ff2393e712456b1c08d9160514d2b85f4
+This branch already contains the guest edits. Use the matching Timer2 commit for both drivers and packaging. The patch below is only for a clean upstream checkout. Decode the APK in a separate working directory outside the repository so apktool cannot overwrite the lab source directory. Copy pack2.py into that working directory.
+
+HyperWin Lab Timer2. Unofficial diagnostic build. Source base nanofuxion/hyperwin 4c1d2e8ff2393e712456b1c08d9160514d2b85f4
 Apply lab2.patch to that tree. The two test.sh files replace build.sh for local unsigned builds with ROOT/dep/usr/share/mingw-w64/include, clang 19, lld-link, DLLTOOL=llvm-dlltool. Sign both SYS files using your own guest test certificate with osslsigncode. No private keys included.
 Decode upstream hyperwin-0.1.4-issue3-test5.apk with apktool 2.11.1 into lab/. Run python3 pack2.py once from the parent. Replace lab/assets/machine/drivers/{hwpci,hwvsinput}.sys with signed drivers. Rebuild apktool b lab, align and sign APK with your own key. Reinstalling with a different signing key over an existing Lab install will not work.
 Use a fresh disposable VM. Diagnostic only. Not tested on device.

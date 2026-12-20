@@ -86,7 +86,8 @@ static void diag(ULONG index, ULONG value)
     d = (volatile ULONG *)MmMapIoSpace(pa, PAGE_SIZE, MmCached);
     if (!d) return;
     d[index] = value;
-    if (index == 44) {
+    if (index == 40 && value == 4) d[337] = 0x4c414203;
+    if (index == 338) {
         unsigned long long ctl, cval, count;
         __asm__ volatile("isb; mrs %0, cntv_ctl_el0; mrs %1, cntv_cval_el0; mrs %2, cntvct_el0"
                          : "=r"(ctl), "=r"(cval), "=r"(count) :: "memory");
@@ -95,35 +96,30 @@ static void diag(ULONG index, ULONG value)
         d[326] = (ULONG)((cval - count) >> 32);
         d[327] = (ULONG)count;
         d[328] = (ULONG)(count >> 32);
-        /* Single input worker. One trial per driver load. */
-        static unsigned long long first, deadline;
-        static int fired;
+        /* One listener, one write per distinct deadline. Never alter CVAL. */
+        static unsigned long long last;
+        static ULONG restores;
         unsigned long long freq;
+        ULONG cpus = KeQueryActiveProcessorCountEx(0xffff);
         __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        d[333] = KeQueryActiveProcessorCountEx(0xffff);
+        d[333] = cpus;
         d[334] = (ULONG)freq;
-        if (!fired && d[333] == 1 && freq == 13000000 &&
-            d[320] == 0x4c414202 && d[321] == 0 && d[322] == 1 &&
-            ctl == 7 && count > cval && count - cval > freq) {
-            if (!first || deadline != cval) {
-                first = count;
-                deadline = cval;
-            } else if (count > first && count - first >= 10 * freq) {
-                unsigned long long check, current, after;
-                __asm__ volatile("isb; mrs %0, cntv_cval_el0; mrs %1, cntv_ctl_el0"
-                                 : "=r"(check), "=r"(current) :: "memory");
-                if (check == deadline && current == 7) {
-                    fired = 1;
-                    d[331] = (ULONG)current;
-                    d[330] = value;
-                    __asm__ volatile("msr cntv_ctl_el0, %1; isb; mrs %0, cntv_ctl_el0"
-                                     : "=r"(after) : "r"(current & ~2ULL) : "memory");
-                    d[332] = (ULONG)after;
-                    d[336] = value;
-                }
+        if (cpus == 1 && freq == 13000000 && d[320] == 0x4c414202 &&
+            d[321] == 0 && d[322] != 0 && ctl == 7 && count > cval &&
+            count - cval > 26000 && (!restores || cval != last)) {
+            unsigned long long check, current, after;
+            __asm__ volatile("isb; mrs %0, cntv_cval_el0; mrs %1, cntv_ctl_el0"
+                             : "=r"(check), "=r"(current) :: "memory");
+            if (check == cval && current == 7) {
+                __asm__ volatile("msr cntv_ctl_el0, %1; isb; mrs %0, cntv_ctl_el0"
+                                 : "=r"(after) : "r"(current & ~2ULL) : "memory");
+                last = cval;
+                d[330] = value;
+                d[331] = (ULONG)current;
+                d[332] = (ULONG)after;
+                d[336] = ++restores;
             }
-        } else first = 0;
-        d[335] = !!first;
+        }
         d[329] = value;
     }
     MmUnmapIoSpace((PVOID)d, PAGE_SIZE);
@@ -301,7 +297,7 @@ static void sleep_ms(LONG ms)
 /* diag[40]: 1 socket, 2 bound, 3 listening, 4 connected; 0x1xxxx/0x2xxxx/0x3xxxx failure + status. diag[44]: messages. */
 static void listener(PVOID context)
 {
-    ULONG messages = 0;
+    ULONG messages = 0, beats = 0;
     (void)context;
     for (;;) {
         HANDLE listen_h = NULL, conn = NULL;
@@ -330,6 +326,11 @@ static void listener(PVOID context)
                     ULONG len = buf[used];
                     if (len == 0 || len > 32) { used = have; break; }
                     if (used + 1 + len > have) break;
+                    if (len == 3 && buf[used+1] == 0x7e && buf[used+2] == 0x54 && buf[used+3] == 3) {
+                        diag(338, ++beats);
+                        used += 4;
+                        continue;
+                    }
                     on_message(buf + used + 1, len);
                     used += 1 + len;
                     diag(44, ++messages);
