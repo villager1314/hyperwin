@@ -2,6 +2,8 @@
 
 # HyperWin
 
+[MediaTek / GenieZone · R9a 八核实验交接、构建与测试](lab/mtk-smp-r9a/README.md)
+
 ## Get started
 
 1. Download a Windows 11 ARM64 ISO from [Microsoft](https://www.microsoft.com/software-download/windows11arm64). HyperWin does not include Windows, so you need your own license.
