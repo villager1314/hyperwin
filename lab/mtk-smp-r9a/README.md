@@ -2,6 +2,25 @@
 
 **当前任务是验证 R9a 在真机上是否接入 Windows 的 CPU_ON 路径。** 已验证 CPU1 在固件实验中能运行跳板。尚未确认 Windows 八核上线。请把能启动的 R4 单核盘留作对照，用磁盘副本测试。
 
+## 仓库与协作入口
+
+维护者为 [@villager1314](https://github.com/villager1314)。请在 [villager1314/hyperwin](https://github.com/villager1314/hyperwin) 的 [lab/mtk-timer 分支](https://github.com/villager1314/hyperwin/tree/lab/mtk-timer) 协作。R9a 增量源码位于 `lab/mtk-smp-r9a/`。提交变更或发起 PR 时以 `lab/mtk-timer` 为目标。
+
+```bash
+git clone --branch lab/mtk-timer https://github.com/villager1314/hyperwin.git
+cd hyperwin
+```
+
+## Windows 驱动与签名约定
+
+| 组件 | 仓库源码 | APK 内的位置 |
+| --- | --- | --- |
+| PCI 总线 | [guest/drivers/hwpci](../../guest/drivers/hwpci/) | `assets/machine/drivers/hwpci.sys` |
+| 键鼠与手柄输入 | [guest/drivers/hwvsinput](../../guest/drivers/hwvsinput/) | `assets/machine/drivers/hwvsinput.sys` 和 `assets/machine/guest/gpu/hwvsinput.sys` |
+| Triton 显示 | [gpu/guest/triton](../../gpu/guest/triton/) | `assets/machine/guest/gpu/hwtriton/` |
+
+Windows 驱动允许沿用上游测试签名。R9a 继承 R4 的驱动，以上三个 SYS 的内嵌证书均为 `CN=HyperWin Test Driver Signing`。保留 viostor 和 viosock 的微软签名。修改驱动后须重新签名并在测试虚拟机中确认加载，不能沿用修改前的签名。修改 hwvsinput 时核对两份副本。当前 R9a 打包脚本只替换固件，单独编译驱动不会自动将其装入 APK。
+
 ## 先看实测证据
 
 | 版本 | 已知结果 | 还不能推出什么 |
@@ -34,7 +53,17 @@ mkdir -p input
 | r9/COMPAT.EFI | `3aa13ac061f19e21a152bea212ba8974866a5ea4efde6b0118b53a91a765e805` |
 | r9/unsigned.apk | `988b8747f3d28c0e3d5e228cc35888ac96fd839092e76aaabf16ac0f3b397152` |
 
-用 Android Build Tools 的 apksigner 和自己的测试密钥签名。不同证书不能覆盖现有 Lab 安装。建议用独立测试设备，避免卸载导致丢失磁盘。需要原证书时由维护者签名，不要传递私钥。
+### Android Lab APK 发布
+
+向现有 Lab 用户分发时，包名固定为 `dev.hyperwin.lab.timer5`，由维护者 villager1314 用其原有的 `CN=HyperWin Lab` 证书签名。协作者交付源码、测试记录或未签名产物即可。不要将个人调试签名用于覆盖更新，不要索取或提交私钥、密钥库及密码。
+
+发布前用 Android Build Tools 核对已签名 APK，确认 v3 验证通过并逐字比对证书 SHA-256。只看证书名称无法确认能否覆盖安装。
+
+```bash
+apksigner verify --verbose --print-certs HyperWin-Lab-Test8-R9a.apk
+```
+
+R9a 实测 APK 证书 SHA-256 为 `2abcaa445f7af5caa5c1ebc26447ebe72919295951a6df043481bbcf76af90ef`。这是公开证书指纹，和 APK 文件哈希不同。Windows 驱动签名与 APK 签名分开管理。
 
 ## 代码从哪里看
 
