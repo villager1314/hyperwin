@@ -1,0 +1,15 @@
+input/
+*.apk
+*.idsig
+*.jks
+*.p12
+*.zip
+*.efi
+*.EFI
+*.obj
+*.o
+__pycache__/
+.venv/
+r9/map
+r9/test
+r9/relay.h
