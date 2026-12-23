@@ -6,7 +6,7 @@ import pefile
 
 
 def symbols():
-    delta = pefile.PE("build/r4.efi").OPTIONAL_HEADER.SizeOfImage - 4096
+    delta = pefile.PE("firmware/baseline/COMPAT.EFI").OPTIONAL_HEADER.SizeOfImage - 4096
     origin = pefile.PE("build/add.efi").OPTIONAL_HEADER.ImageBase
     table = Path("build/map").read_text()
 
@@ -51,9 +51,9 @@ def generate():
 
 
 def link():
-    r = pefile.PE("build/r4.efi")
+    r = pefile.PE("firmware/baseline/COMPAT.EFI")
     a = pefile.PE("build/add.efi")
-    out = bytearray(open("build/r4.efi", "rb").read())
+    out = bytearray(open("firmware/baseline/COMPAT.EFI", "rb").read())
 
     def w(fmt, at, v):
         struct.pack_into("<" + fmt, out, at, v)
@@ -94,7 +94,7 @@ def link():
         j,
         0x14000000 | (((r.OPTIONAL_HEADER.AddressOfEntryPoint - b) // 4) & 0x3FFFFFF),
     )
-    assert out[1024:18432] == open("build/r4.efi", "rb").read()[1024:]
+    assert out[1024:18432] == open("firmware/baseline/COMPAT.EFI", "rb").read()[1024:]
     open("build/COMPAT.EFI", "wb").write(out)
     print("efi size", len(out))
 
