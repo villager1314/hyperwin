@@ -4,12 +4,39 @@ Based on villager1314/hyperwin lab/mtk-timer R12 (9457e696730d47c9865be9d8c80086
 Credits to nanofuxion/hyperwin for HyperWin, issue #3 Test11 SGI and topology design and the included upstream Android classes.dex, huughjjnm for mapping experiments and dt0-imsyu/U-AVF for the earlier public research. The Lab EFI adapter is built here from R12, without importing U-AVF code.
 Upstream discussion https://github.com/nanofuxion/hyperwin/issues/3#issuecomment-7972710355
 
-## Build
-Run on Linux x86_64 with Python 3.12 venv, gcc with UBSan, unzip and sha256sum.
-Supply input/HyperWin-Lab-Test8-R4.apk, input/kernel.zip containing ntoskrnl.exe 10.0.26100.9457, and input/hyperwin-0.1.4-issue3-test11.apk from
-https://github.com/nanofuxion/hyperwin/releases/download/v0.1.4-issue3-test/hyperwin-0.1.4-issue3-test11.apk
-Install requirements.txt with pip, then bash reproduce.sh. Sign r9/unsigned.apk using the original Lab key locally. The historical r9 path remains for reproducibility. Inputs, credentials and Windows binaries are excluded.
-Signed Lab APK SHA256 1582b5836e7090da1163be6766fed618f884fe218211ebc9333bae012070fca1
+## Build and test
+
+Run from `lab/mediatek` on Linux x86_64 with Python 3.12, GCC (including
+UBSan), Bash, unzip and sha256sum. Build outputs stay in `build/`.
+The R13 adapter is still linked onto the **exact R4 firmware**. It is not
+a standalone replacement for upstream COMPAT or an Android Gradle target.
+
+1. Create a venv, activate it and run `python -m pip install -r requirements.txt`.
+2. Place the original Lab Test8 R4 APK in `input/HyperWin-Lab-Test8-R4.apk`.
+3. Run `bash build.sh firmware` to produce `build/COMPAT.EFI`.
+4. For tests, add `input/kernel.zip` containing `ntoskrnl.exe` (10.0.26100.9457)
+   at the archive root. Run `bash build.sh test` to rebuild and run the C
+   checks plus Unicorn with normal, alternate and synthetic shifted layouts.
+5. For packaging, also provide `input/hyperwin-0.1.4-issue3-test11.apk`
+   and run `bash build.sh package`. This runs the tests first. Alternatively
+   use the signed [Lab R13 APK](https://github.com/villager1314/hyperwin/releases/tag/v0.1.4-lab-r13)
+   as the DEX source with `DEX_APK=input/HyperWin-Lab-R13.apk bash build.sh package`.
+   Both paths verify the APK and require the same DEX digest.
+6. Sign `build/unsigned.apk` locally with the original Lab key for upgrades.
+   Never commit keys, Windows files, input APKs or generated images.
+
+## Source map
+
+- `firmware/compat.c` installs the hooks. Topology and PE scanning live in
+  private headers to preserve the original single translation unit.
+- `firmware/relay.S` contains the CPU, interrupt and timer routines.
+  `base.S` provides the branch patched at link time.
+- `tools/firmware.py` generates the relay header and links the adapter.
+  `tools/package.py` updates both EFI copies and the Android DEX.
+- `tests/` contains the native and emulated checks. Importing the tools
+  does not build or overwrite the EFI.
+
+Original R13 snapshot and historical test log: [591e809](https://github.com/villager1314/hyperwin/tree/591e80958a78d198261741967ac70e8dece4869c/lab/mtk-smp-r13).
 
 ## Changes
 R4 base remains. On accepted MADT/FADT, scan CPU_ON literal users and their indirect call, require original HVC worker checks and bounded unwind coverage. Keep original first call and retry -2 with context zero on valid secondary CPUs. CPU0 must have affinity zero. Sorted unique enabled MPIDRs, 2 to 8, Aff0 below 16. Seven one-shot slots. CPU hotplug and retries after a failed second call are untested.
