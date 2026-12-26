@@ -1,0 +1,42 @@
+name: HyperWin Lab R14
+on:
+  push:
+    branches: [lab/mtk-timer]
+    paths: [lab/mediatek/r14.py, .github/workflows/lab-r14.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cd lab/mediatek && python3 r14.py
+      - name: Sign and verify with Lab key
+        working-directory: lab/mediatek/build/r14
+        env:
+          STORE: ${{ secrets.HYPERWIN_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.HYPERWIN_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.HYPERWIN_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.HYPERWIN_KEY_PASSWORD }}
+        run: |
+          set -eu
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$STORE" | base64 -d > "$key"
+          bt=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$bt" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out HyperWin-Lab-R14.apk HyperWin-Lab-R14-unsigned.apk
+          "$bt" verify --verbose --print-certs HyperWin-Lab-R14.apk
+          "$(dirname "$bt")/zipalign" -c -P 16 4 HyperWin-Lab-R14.apk
+          sha256sum HyperWin-Lab-R14.apk PanVK_G925_R14.zip > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HyperWin-Lab-R14
+          path: |
+            lab/mediatek/build/r14/HyperWin-Lab-R14.apk
+            lab/mediatek/build/r14/PanVK_G925_R14.zip
+            lab/mediatek/build/r14/SHA256SUMS
