@@ -1,0 +1,290 @@
+--- a/viostor/virtio_stor.c
++++ b/viostor/virtio_stor.c
+@@ -35,6 +35,38 @@
+ #include "virtio_stor.tmh"
+ #endif
+ 
++/* Lab R15. Standard StorPort timer, INTx single-queue adapters only.
++ * The timer queues the existing completion DPC, never touches a virtqueue.
++ * Do not request a spin loop even if the registry interval is zero. */
++static ULONG LabSetting(PVOID dev, PUCHAR key, ULONG fallback)
++{
++    ULONG len = sizeof(ULONG);
++    PUCHAR buf = StorPortAllocateRegistryBuffer(dev, &len);
++    if (buf != NULL)
++    {
++        if (len >= sizeof(ULONG) &&
++            StorPortRegistryRead(dev, key, 1, MINIPORT_REG_DWORD, buf, &len) && len == sizeof(ULONG))
++            StorPortCopyMemory(&fallback, buf, sizeof(ULONG));
++        StorPortFreeRegistryBuffer(dev, buf);
++    }
++    return fallback;
++}
++
++static HW_TIMER LabTimer;
++static BOOLEAN LabActive(PADAPTER_EXTENSION a)
++{
++    return a->labPollUs != 0 && !a->dump_mode && !a->msix_enabled &&
++           a->num_queues == 1 && !a->removed && !a->stopped &&
++           !a->reset_in_progress_count && a->dpc_ok;
++}
++
++static VOID LabArm(PVOID dev)
++{
++    PADAPTER_EXTENSION a = dev;
++    if (LabActive(a) && InterlockedCompareExchange(&a->labTimerArmed, 1, 0) == 0)
++        StorPortNotification(RequestTimerCall, dev, LabTimer, a->labPollUs);
++}
++
+ BOOLEAN IsCrashDumpMode;
+ 
+ #ifdef EVENT_TRACING
+@@ -263,6 +295,10 @@
+     ULONG max_queues;
+     ULONG Size;
+     ULONG HeapSize;
++    ULONG max_data_segments;
++    ULONG target_queue_depth;
++    ULONG ring_desc_budget;
++    ULONG segments_per_request;
+ 
+     PVOID uncachedExtensionVa;
+     ULONG extensionSize;
+@@ -277,6 +313,12 @@
+     adaptExt->system_io_bus_number = ConfigInfo->SystemIoBusNumber;
+     adaptExt->slot_number = ConfigInfo->SlotNumber;
+     adaptExt->dump_mode = IsCrashDumpMode;
++    adaptExt->labPollUs = 0;
++    if (!IsCrashDumpMode && !LabSetting(DeviceExtension, (PUCHAR)"DisableCompletionPoll", 0))
++    {
++        ULONG us = LabSetting(DeviceExtension, (PUCHAR)"PollIntervalUs", 1000);
++        adaptExt->labPollUs = min(max(us, 1000u), 100000u);
++    }
+ 
+     ConfigInfo->Master = TRUE;
+     ConfigInfo->ScatterGather = TRUE;
+@@ -425,13 +467,39 @@
+         adaptExt->indirect = CHECKBIT(adaptExt->features, VIRTIO_RING_F_INDIRECT_DESC);
+     }
+ 
+-    if (adaptExt->dump_mode)
+-    {
+-        ConfigInfo->NumberOfPhysicalBreaks = SCSI_MINIMUM_PHYSICAL_BREAKS;
+-    }
+-    else
++    /*
++     * Segment count and queue depth come out of one budget: the virtqueue.
++     *
++     * Without VIRTIO_RING_F_INDIRECT_DESC an outstanding request occupies its
++     * entire descriptor chain in the split ring -- out_hdr + status + one
++     * descriptor per data segment. Deriving the advertised segment count and
++     * the device queue depth independently lets their product exceed the ring:
++     * a worst-case (fully fragmented) SG list then makes virtqueue_add_buf fail
++     * with -ENOSPC as soon as a second request is queued. The failure is not
++     * graceful -- the SRB comes back as SRB_STATUS_BUSY and the adapter is
++     * paused until the StorPort watchdog fires -- so sequential throughput
++     * collapses to a few MB/s. It is intermittent because it depends on how
++     * fragmented the SG list of any given transfer happens to be.
++     *
++     * With indirect descriptors a request costs one ring descriptor (its chain
++     * lives in a separate table), so only the device's own seg_max applies.
++     */
++    max_data_segments = adaptExt->dump_mode ? SCSI_MINIMUM_PHYSICAL_BREAKS : MAX_PHYS_SEGMENTS;
++
++    /* Never advertise more segments than the device accepts in one chain. This
++     * clamp applies to both descriptor modes. */
++    if (CHECKBIT(adaptExt->features, VIRTIO_BLK_F_SEG_MAX))
+     {
+-        ConfigInfo->NumberOfPhysicalBreaks = MAX_PHYS_SEGMENTS;
++        ULONG size_max = adaptExt->info.size_max;
++        ULONG seg_max = adaptExt->info.seg_max;
++        if (seg_max > 0)
++        {
++            /* A size_max that is not a multiple of PAGE_SIZE splits a page-sized
++             * segment across two descriptors; scale the usable count down. */
++            if (size_max && size_max <= MAXULONG - PAGE_SIZE)
++                seg_max = (ULONG)(((ULONGLONG)seg_max * size_max) / ROUND_TO_PAGES(size_max));
++            max_data_segments = min(max_data_segments, (seg_max > 1) ? (seg_max - 1) : 1);
++        }
+     }
+ 
+     if (adaptExt->indirect)
+@@ -440,20 +508,25 @@
+     }
+     else
+     {
+-        ConfigInfo->NumberOfPhysicalBreaks = max(SCSI_MINIMUM_PHYSICAL_BREAKS, (queueLength / 4));
+-        adaptExt->queue_depth = max(((queueLength / ConfigInfo->NumberOfPhysicalBreaks) - 1), 1);
+-    }
+-    if (CHECKBIT(adaptExt->features, VIRTIO_BLK_F_SEG_MAX))
+-    {
+-        ULONG size_max = adaptExt->info.size_max;
+-        ULONG seg_max = adaptExt->info.seg_max;
+-        if ((size_max > 0) && (seg_max > 0))
+-        {
+-            seg_max = (ULONG)((ULONGLONG)seg_max * size_max) / (ROUND_TO_PAGES(size_max));
+-            ConfigInfo->NumberOfPhysicalBreaks = seg_max - 1;
+-        }
++        /* Keep the historical target depth (three requests for a 256-entry
++         * ring), then divide the usable ring between that many whole chains. */
++        target_queue_depth = max(SCSI_MINIMUM_PHYSICAL_BREAKS, (queueLength / 4));
++        target_queue_depth = (queueLength > target_queue_depth) ? ((queueLength / target_queue_depth) - 1) : 1;
++        target_queue_depth = max(target_queue_depth, 1);
++
++        ring_desc_budget = (queueLength > VIRTIO_BLK_CTRL_DESC_RESERVE) ? (queueLength - VIRTIO_BLK_CTRL_DESC_RESERVE)
++                                                                        : 1;
++        /* Reserve one extra SG entry for an unaligned buffer. */
++        segments_per_request = ring_desc_budget / target_queue_depth;
++        segments_per_request = (segments_per_request > VIRTIO_BLK_REQ_DESC_OVERHEAD) ? (segments_per_request -
++                                                                                        VIRTIO_BLK_REQ_DESC_OVERHEAD)
++                                                                                     : 1;
++
++        max_data_segments = min(max_data_segments, segments_per_request > 1 ? segments_per_request - 1 : 1);
++        adaptExt->queue_depth = max((ring_desc_budget / (max_data_segments + 1 + VIRTIO_BLK_REQ_DESC_OVERHEAD)), 1);
+     }
+ 
++    ConfigInfo->NumberOfPhysicalBreaks = max_data_segments;
+     ConfigInfo->MaximumTransferLength = ConfigInfo->NumberOfPhysicalBreaks * PAGE_SIZE;
+     ConfigInfo->NumberOfPhysicalBreaks++;
+     adaptExt->max_tx_length = ConfigInfo->MaximumTransferLength;
+@@ -1126,6 +1199,7 @@
+                 {
+                     CompleteRequestWithStatus(DeviceExtension, (PSRB_TYPE)Srb, SRB_STATUS_ERROR);
+                 }
++                else LabArm(DeviceExtension);
+                 return TRUE;
+             }
+ 
+@@ -1208,6 +1282,7 @@
+                 {
+                     CompleteRequestWithStatus(DeviceExtension, (PSRB_TYPE)Srb, SRB_STATUS_BUSY);
+                 }
++                else LabArm(DeviceExtension);
+                 return TRUE;
+             }
+         case SCSIOP_START_STOP_UNIT:
+@@ -1260,6 +1335,7 @@
+                 {
+                     CompleteRequestWithStatus(DeviceExtension, (PSRB_TYPE)Srb, SRB_STATUS_ERROR);
+                 }
++                else LabArm(DeviceExtension);
+                 return TRUE;
+             }
+         case SCSIOP_UNMAP:
+@@ -1270,6 +1346,7 @@
+                     RhelDbgPrint(TRACE_LEVEL_ERROR, "RhelDoUnMap failed.\n");
+                     CompleteRequestWithStatus(DeviceExtension, (PSRB_TYPE)Srb, SRB_STATUS_ERROR);
+                 }
++                else LabArm(DeviceExtension);
+                 return TRUE;
+             }
+     }
+@@ -1755,10 +1832,10 @@
+         SupportPages->SupportedPageList[1] = VPD_SERIAL_NUMBER;
+         SupportPages->SupportedPageList[2] = VPD_DEVICE_IDENTIFIERS;
+         SupportPages->SupportedPageList[3] = VPD_BLOCK_LIMITS;
+-        SupportPages->PageLength = 4;
++        SupportPages->SupportedPageList[4] = VPD_BLOCK_DEVICE_CHARACTERISTICS;
++        SupportPages->PageLength = 5;
+         if (adaptExt->max_unmap_lba_count)
+         {
+-            SupportPages->SupportedPageList[4] = VPD_BLOCK_DEVICE_CHARACTERISTICS;
+             SupportPages->SupportedPageList[5] = VPD_LOGICAL_BLOCK_PROVISIONING;
+             SupportPages->PageLength = 6;
+         }
+@@ -1830,7 +1907,7 @@
+         CharacteristicsPage->PageCode = VPD_BLOCK_DEVICE_CHARACTERISTICS;
+         CharacteristicsPage->PageLength = 0x3C;
+         CharacteristicsPage->MediumRotationRateMsb = 0;
+-        CharacteristicsPage->MediumRotationRateLsb = 0;
++        CharacteristicsPage->MediumRotationRateLsb = 1;
+         CharacteristicsPage->NominalFormFactor = 0;
+         SrbStatus = RhelCopyVpdPage(Srb, &response, sizeof(response));
+     }
+@@ -2267,6 +2344,17 @@
+     return FALSE;
+ }
+ 
++static VOID LabTimer(PVOID dev)
++{
++    PADAPTER_EXTENSION a = dev;
++    InterlockedExchange(&a->labTimerArmed, 0);
++    if (LabActive(a) && *(volatile ULONG *)&a->processing_srbs[0].srb_cnt != 0)
++    {
++        CompleteDPC(dev, a->msix_has_config_vector);
++        LabArm(dev);
++    }
++}
++
+ UCHAR ReportDeviceIdentifier(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
+ {
+     UCHAR response[sizeof(VPD_IDENTIFICATION_PAGE) + sizeof(VPD_IDENTIFICATION_DESCRIPTOR) + BLOCK_SERIAL_STRLEN] = {0};
+--- a/viostor/virtio_stor.h
++++ b/viostor/virtio_stor.h
+@@ -95,6 +95,15 @@
+ #define MAX_PHYS_SEGMENTS                  512
+ #define VIRTIO_MAX_SG                      (3 + MAX_PHYS_SEGMENTS)
+ 
++/* Every virtio-blk request carries an out_hdr and a status descriptor on top of
++ * its data segments. Without VIRTIO_RING_F_INDIRECT_DESC the whole chain sits in
++ * the split ring, so this is what each outstanding request costs beyond its
++ * data. */
++#define VIRTIO_BLK_REQ_DESC_OVERHEAD       2
++/* Descriptors held back from the read/write budget so a control request (flush,
++ * get id, discard) still fits when the data path has taken its full share. */
++#define VIRTIO_BLK_CTRL_DESC_RESERVE       3
++
+ #define VIOBLK_POOL_TAG                    'BoiV'
+ 
+ #define MAX_SUPPORTED_PAGE_CODES           6
+@@ -265,6 +274,8 @@
+     REQUEST_LIST processing_srbs[MAX_CPU];
+     ULONG reset_in_progress_count;
+     volatile LONG rr_queue_index;
++    volatile LONG labTimerArmed;
++    ULONG labPollUs;
+     ULONGLONG fw_ver;
+ #ifdef DBG
+     LONG srb_cnt;
+--- a/viostor/virtio_stor_hw_helper.c
++++ b/viostor/virtio_stor_hw_helper.c
+@@ -180,7 +180,8 @@
+             VioStorVQUnlock(DeviceExtension, MessageId, &LockHandle, FALSE);
+         }
+         RhelDbgPrint(TRACE_LEVEL_ERROR, " Can not add packet to queue %d.\n", QueueNumber);
+-        StorPortBusy(DeviceExtension, 2);
++        /* A single outstanding chain may fill the ring. */
++        StorPortBusy(DeviceExtension, 1);
+     }
+     if (notify)
+     {
+@@ -263,7 +264,8 @@
+     if (!result)
+     {
+         RhelDbgPrint(TRACE_LEVEL_ERROR, " All queues full, calling StorPortBusy.\n");
+-        StorPortBusy(DeviceExtension, 2);
++        /* A single outstanding chain may fill the ring. */
++        StorPortBusy(DeviceExtension, 1);
+     }
+ 
+     if (notify)
+@@ -428,7 +430,8 @@
+     {
+         VioStorVQUnlock(DeviceExtension, MessageId, &LockHandle, FALSE);
+         RhelDbgPrint(TRACE_LEVEL_ERROR, " Can not add packet to queue %d.\n", QueueNumber);
+-        StorPortBusy(DeviceExtension, 2);
++        /* A single outstanding chain may fill the ring. */
++        StorPortBusy(DeviceExtension, 1);
+     }
+     if (notify)
+     {
+@@ -518,7 +521,8 @@
+     {
+         VioStorVQUnlock(DeviceExtension, MessageId, &LockHandle, FALSE);
+         RhelDbgPrint(TRACE_LEVEL_ERROR, " Can not add packet to queue %d.\n", QueueNumber);
+-        StorPortBusy(DeviceExtension, 2);
++        /* A single outstanding chain may fill the ring. */
++        StorPortBusy(DeviceExtension, 1);
+     }
+     if (notify)
+     {

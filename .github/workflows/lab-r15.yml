@@ -1,0 +1,87 @@
+name: HyperWin Lab R15
+on:
+  push:
+    branches: [lab/mtk-timer]
+    paths: [lab/mediatek/io.patch, lab/mediatek/r15.py, .github/workflows/lab-r15.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  viostor:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: virtio-win/kvm-guest-drivers-windows
+          ref: ed37ad0a17d5eb7ea4d28a24fd5a90a9c364af87
+          path: upstream
+          persist-credentials: false
+      - uses: microsoft/setup-msbuild@v2
+      - working-directory: upstream
+        shell: pwsh
+        run: |
+          git apply --ignore-space-change ../lab/mediatek/io.patch
+          if ($LASTEXITCODE) { throw 'patch failed' }
+          foreach ($project in 'VirtIO/VirtioLib.vcxproj','viostor/viostor.vcxproj') {
+            msbuild $project /m /v:minimal '/p:Configuration=Win11 Release' /p:Platform=ARM64 /p:ApiValidator_Enable=false /p:SpectreMitigation=false /p:SignMode=Off /p:_BUILD_MINOR_VERSION_=30215
+            if ($LASTEXITCODE) { throw 'compile failed' }
+          }
+          $file = Get-ChildItem viostor -Filter viostor.sys -Recurse | Select-Object -First 1
+          if (!$file) { throw 'missing driver' }
+          mkdir ../driver
+          Copy-Item $file.FullName ../driver/viostor.sys
+          Copy-Item viostor/LICENSE ../driver/LICENSE-viostor.txt
+          Copy-Item VirtIO/LICENSE ../driver/LICENSE-VirtIO.txt
+          $cert=New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=HyperWin Lab R15 Storage Test' -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy NonExportable -HashAlgorithm SHA256
+          $sign=(Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+          & $sign sign /fd SHA256 /sha1 $cert.Thumbprint ../driver/viostor.sys
+          if ($LASTEXITCODE) { throw 'sign failed' }
+          $sig=Get-AuthenticodeSignature ../driver/viostor.sys
+          if ($sig.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or $sig.Status -eq 'HashMismatch') { throw 'signature mismatch' }
+          Export-Certificate -Cert $cert -FilePath ../driver/R15.cer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: storage-arm64
+          path: driver
+  package:
+    needs: viostor
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: storage-arm64
+          path: lab/mediatek/driver
+      - run: cd lab/mediatek && python3 r15.py
+      - name: Sign and verify with Lab key
+        working-directory: lab/mediatek/build/r14
+        env:
+          STORE: ${{ secrets.HYPERWIN_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.HYPERWIN_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.HYPERWIN_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.HYPERWIN_KEY_PASSWORD }}
+        run: |
+          set -eu
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$STORE" | base64 -d > "$key"
+          bt=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$bt" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out HyperWin-Lab-R15.apk HyperWin-Lab-R15-unsigned.apk
+          "$bt" verify --verbose --print-certs HyperWin-Lab-R15.apk
+          "$(dirname "$bt")/zipalign" -c -P 16 4 HyperWin-Lab-R15.apk
+          sha256sum HyperWin-Lab-R15.apk PanVK_G925_R14.zip > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HyperWin-Lab-R15
+          path: |
+            lab/mediatek/build/r14/HyperWin-Lab-R15.apk
+            lab/mediatek/build/r14/PanVK_G925_R14.zip
+            lab/mediatek/build/r14/SHA256SUMS
