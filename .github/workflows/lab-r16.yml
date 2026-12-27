@@ -1,0 +1,67 @@
+name: HyperWin Lab R16
+on:
+  push:
+    branches: [lab/mtk-timer]
+    paths: ['lab/mediatek/r16/**', '.github/workflows/lab-r16.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: HyperWin-Lab-R15
+          github-token: ${{ github.token }}
+          run-id: 52032883855
+          path: lab/mediatek/r16/base
+      - name: Compile agent and Android bridge
+        working-directory: lab/mediatek/r16
+        run: |
+          set -eu
+          python3 -m pip install --target pk ziglang==0.13.0
+          root=https://raw.githubusercontent.com/nanofuxion/hyperwin/806a342032c711ca99f451673c4f2557ba643ee8
+          curl -fsSL "$root/guest/agent/hwagent.c" -o hwagent.c
+          curl -fsSL "$root/include/hw_abi.h" -o hw_abi.h
+          curl -fsSL https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar -o a.jar
+          sha256sum -c inputs.sha256
+          ZIG=pk/ziglang/zig bash makeagent.sh
+          java -jar a.jar d -r base/HyperWin-Lab-R15.apk -o lab
+          python3 patch16.py
+          java -jar a.jar b lab -o dummy.apk
+          android="$ANDROID_HOME/platforms/android-35/android.jar"
+          bt=$(find "$ANDROID_HOME/build-tools" -name d8 | sort -V | tail -1)
+          mkdir dex
+          javac --release 8 -cp "$android" -d classes Bridge16.java
+          "$bt" --lib "$android" --min-api 30 --output dex classes/dev/hyperwin/app/Bridge16*.class
+          python3 pack16.py
+      - name: Sign and verify with Lab key
+        working-directory: lab/mediatek/r16
+        env:
+          STORE: ${{ secrets.HYPERWIN_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.HYPERWIN_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.HYPERWIN_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.HYPERWIN_KEY_PASSWORD }}
+        run: |
+          set -eu
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$STORE" | base64 -d > "$key"
+          bt=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$bt" sign --ks "$key" --ks-key-alias "$KEY_ALIAS" --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out HyperWin-Lab-R16.apk HyperWin-Lab-R16-unsigned.apk
+          "$bt" verify --verbose --print-certs HyperWin-Lab-R16.apk
+          "$(dirname "$bt")/zipalign" -c -P 16 4 HyperWin-Lab-R16.apk
+          sha256sum HyperWin-Lab-R16.apk > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HyperWin-Lab-R16
+          path: |
+            lab/mediatek/r16/HyperWin-Lab-R16.apk
+            lab/mediatek/r16/SHA256SUMS
