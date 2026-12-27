@@ -26,10 +26,8 @@ jobs:
         run: |
           set -eu
           python3 -m pip install --target pk ziglang==0.13.0
-          root=https://raw.githubusercontent.com/nanofuxion/hyperwin/806a342032c711ca99f451673c4f2557ba643ee8
-          curl -fsSL "$root/guest/agent/hwagent.c" -o hwagent.c
-          curl -fsSL "$root/include/hw_abi.h" -o hw_abi.h
-          curl -fsSL https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar -o a.jar
+          cp ../../../guest/agent/hwagent.c ../../../include/hw_abi.h .
+          curl --retry 4 --retry-all-errors -fsSL https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar -o a.jar
           sha256sum -c inputs.sha256
           ZIG=pk/ziglang/zig bash makeagent.sh
           java -jar a.jar d -r base/HyperWin-Lab-R15.apk -o lab
